@@ -61,6 +61,8 @@ import { createTeam } from './team.mjs';
 import { lane } from './lanes.mjs'; // STORE (30 Oct 2026): the work lane and the send lane
 import { refuse } from './guard.mjs'; // STORE (30 Oct 2026): no other web page may change the office
 import * as meter from './meter.mjs'; // STORE (25 Oct 2026): tokens per task, per chat turn and per Telegram message
+import * as toolErrors from './toolerrors.mjs'; // STORE (2 Dec 2026): failed tool calls kept on the task, word for word
+import * as runfail from './runfail.mjs'; // STORE (3 Dec 2026): a usage limit or error ends the task as failed
 import { fromRun, add as addTokens, tokensText } from './src/tokens.js';
 import { normModel, modelFor, modelArgs, modelId, modelName, MODEL_KEYS, DEFAULT_MODEL, normEffort, effortFor, effortName, EFFORT_KEYS } from './src/models.js';
 import { parseWhen, describe, valid as validWhen, untilText } from './src/when.js';
@@ -160,7 +162,7 @@ async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RU
     const cleanup = () => fs.rmSync(promptDir, { recursive: true, force: true });
     let p; try { p = spawn('claude', args, { cwd: CLI_CWD, env, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { cleanup(); return reject(e); }
     p.stdin.on('error', () => {}); p.stdin.end(user); // the request: `claude -p` with no prompt argument reads it from stdin
-    let out = '', err = '', text = '', used = [], gotResult = false, usageOut = null, modelUsageOut = null, modelUsed = null; const calls = [];
+    let out = '', err = '', text = '', used = [], gotResult = false, usageOut = null, modelUsageOut = null, modelUsed = null, runFailed = null; const calls = [];
     const fail = e => { cleanup(); e.calls = calls; reject(e); };
     const timer = setTimeout(() => { p.kill('SIGKILL'); fail(new Error(`Claude took longer than ${timeout / 1000} s`)); }, timeout);
     const feed = line => {
@@ -172,7 +174,7 @@ async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RU
         const c = calls.find(x => x.id === b.tool_use_id); if (!c) continue;
         c.ok = !b.is_error; if (b.is_error) c.error = (typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map(x => x.text || '').join(' ') : '').trim().slice(0, 500) || 'the tool returned an error';
       }
-      if (j.type === 'result') { gotResult = true; text = String(j.result || '').trim(); if (j.is_error && !text) text = ''; usageOut = j.usage || null; modelUsageOut = j.modelUsage || null; modelUsed = ranOn(j.modelUsage, model); }
+      if (j.type === 'result') { gotResult = true; text = String(j.result || '').trim(); if (j.is_error && !text) text = ''; usageOut = j.usage || null; modelUsageOut = j.modelUsage || null; modelUsed = ranOn(j.modelUsage, model); runFailed = runfail.failed(j); } // STORE (3 Dec 2026): a limit or error is not a result
     };
     p.stdout.on('data', d => { out += d; let i; while ((i = out.indexOf('\n')) >= 0) { feed(out.slice(0, i)); out = out.slice(i + 1); } });
     p.stderr.on('data', d => { err += d; });
@@ -182,6 +184,7 @@ async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RU
       if (code !== 0 && !gotResult) return fail(new Error(`claude exited ${code}${err ? ': ' + err.trim().slice(0, 300) : ''}`));
       if (!gotResult) { try { text = String(JSON.parse(out).result || '').trim(); } catch { text = out.trim(); } }
       bumpUsage(usageOut, modelUsageOut); // STORE: modelUsage is the whole run (Chrome's helper too)
+      if (runFailed) { console.warn(`  ✗ ${runFailed}`); return fail(new Error(runFailed)); } // STORE (3 Dec 2026, runfail.mjs)
       resolve({ text, tools: used, calls, usage: usageOut, modelId: modelUsed });
     });
   });
@@ -298,9 +301,9 @@ async function run(task, feedback, mode) { // mode: undefined (a task from the b
   const user = `Task: ${task.title}\nOwner's request: ${task.text}` + (task.goalContext ? `\n\n${task.goalContext}\n` : '') + (task.plan?.length ? `\nAgreed plan: ${task.plan.join(' → ')}` : '') + routineLine + modeLine + // STORE spec 0007: earlier goal steps, fenced data, on the draft and every rework
     (feedback ? `\n\nThe owner reviewed your previous version and asked for changes: "${feedback}"\nPrevious version:\n${task.result}` + (mode === 'draft' ? actions.reworkLine(task.actions) : '') : '');
   const { pick, eff } = pickFor(task, a);
-  const { text, tools, modelId: ran, runDenied, runGateFailed } = await askFor(mode, path.join(GATES, `${task.id}-run`), system, user, { model: pick.model, effort: eff.effort });
+  const { text, tools, calls, modelId: ran, runDenied, runGateFailed } = await askFor(mode, path.join(GATES, `${task.id}-run`), system, user, { model: pick.model, effort: eff.effort });
   if (!text) throw new Error('Claude returned nothing');
-  return { result: text, read, tools: toolKeys(tools), used: mcp.namesOf(tools), skills: skills.names(a), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, runDenied, runGateFailed };
+  return { result: text, read, tools: toolKeys(tools), used: mcp.namesOf(tools), skills: skills.names(a), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, runDenied, runGateFailed, toolErrors: toolErrors.failedCalls(calls) };
 }
 
 /* ---------- V3.2 (16 Sep) Agent Teams: the lead plans, the desks work at once, the lead writes the final ---------- */
@@ -331,11 +334,12 @@ async function runTeam(task, mode) {
       const system = agentSystem(a, index, read, { extra: teams.teamSection({ me: a, lead, pieces: task.team.pieces, nameOf }), words: 220 });
       const user = `Task (the whole request, for context): ${task.title}\nOwner's request: ${task.text}\n\nYOUR PIECE: ${piece.title}\n${piece.text}` + routineLineFor(task) + modeLineFor(mode, task, 'piece');
       const { pick, eff } = pickFor(task, a);
-      const { text, tools, modelId: ran, runDenied, runGateFailed } = await askFor(mode, path.join(GATES, `${task.id}-${a.id}-run`), system, user, { model: pick.model, effort: eff.effort });
+      const { text, tools, calls, modelId: ran, runDenied, runGateFailed } = await askFor(mode, path.join(GATES, `${task.id}-${a.id}-run`), system, user, { model: pick.model, effort: eff.effort });
       const { body, messages } = teams.parseMessages(text, ids);
-      Object.assign(piece, { result: body || '(empty)', tools: toolKeys(tools), used: mcp.namesOf(tools), read, modelId: ran, error: !text, ...(runDenied.length ? { runDenied } : {}), ...(runGateFailed ? { runGateFailed } : {}) });
+      const errs = toolErrors.failedCalls(calls); // STORE (2 Dec 2026)
+      Object.assign(piece, { result: body || '(empty)', tools: toolKeys(tools), used: mcp.namesOf(tools), read, modelId: ran, error: !text, ...(runDenied.length ? { runDenied } : {}), ...(runGateFailed ? { runGateFailed } : {}), ...(errs.length ? { toolErrors: errs } : {}) });
       for (const m of messages) task.team.messages.push({ from: a.id, to: m.to === lead.id ? 'lead' : m.to, text: m.text, at: Date.now() });
-    } catch (e) { Object.assign(piece, { result: 'Could not complete this piece: ' + e.message, error: true }); }
+    } catch (e) { const errs = toolErrors.failedCalls(e.calls); Object.assign(piece, { result: 'Could not complete this piece: ' + e.message, error: true, ...(errs.length ? { toolErrors: errs } : {}) }); }
     piece.state = 'done'; piece.doneAt = Date.now(); persist(task);
     console.log(`    ${piece.error ? '✗' : '✓'} ${a.name}: ${piece.title} (${(piece.result || '').length} chars${piece.tools?.length ? ', tools: ' + piece.tools.join(' ') : ''})`);
   });
@@ -350,13 +354,14 @@ async function runTeamLead(task, feedback, mode) {
   const system = agentSystem(lead, index, read, { extra: `TEAM\nYou lead this team. The pieces below were done by your teammates (one of them may be yours). You write the finished deliverable from them.`, words: 450 });
   const user = teams.synthPrompt({ task, pieces: tm.pieces || [], messages: tm.messages || [], nameOf, feedback }) + routineLineFor(task) + modeLineFor(mode, task, 'lead') + (feedback && mode === 'draft' ? actions.reworkLine(task.actions) : '');
   const { pick, eff } = pickFor(task, lead);
-  const { text, tools, modelId: ran, runDenied: leadDenied, runGateFailed: leadFailed } = await askFor(mode, path.join(GATES, `${task.id}-run`), system, user, { model: pick.model, effort: eff.effort, maxTokens: 6000 });
+  const { text, tools, calls, modelId: ran, runDenied: leadDenied, runGateFailed: leadFailed } = await askFor(mode, path.join(GATES, `${task.id}-run`), system, user, { model: pick.model, effort: eff.effort, maxTokens: 6000 });
   if (!text) throw new Error('Claude returned nothing');
   const runDenied = [...(tm.pieces || []).flatMap(p => p.runDenied || []), ...leadDenied], runGateFailed = leadFailed || (tm.pieces || []).some(p => p.runGateFailed); // STORE spec 0003: the whole team's blocks
   const allTools = [...new Set([...(tm.pieces || []).flatMap(p => p.tools || []), ...toolKeys(tools)])];
   const allUsed = [...new Set([...(tm.pieces || []).flatMap(p => p.used || []), ...mcp.namesOf(tools)])];
   const allRead = [...new Set([...read, ...(tm.pieces || []).flatMap(p => p.read || [])])];
-  return { result: text, read: allRead, tools: allTools, used: allUsed, skills: skills.names(lead), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, team: tm, runDenied, runGateFailed };
+  return { result: text, read: allRead, tools: allTools, used: allUsed, skills: skills.names(lead), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, team: tm, runDenied, runGateFailed,
+    toolErrors: toolErrors.merge(...(tm.pieces || []).map(p => (p.toolErrors || []).map(x => ({ ...x, agent: p.agent }))), toolErrors.failedCalls(calls).map(x => ({ ...x, agent: lead.id }))) }; // STORE (2 Dec 2026)
 }
 function writeNote(task) { // the deliverable becomes a note in the brain, linked to what was read
   fs.mkdirSync(NOTES_DIR, { recursive: true });
@@ -484,7 +489,7 @@ async function runServerTask(id, { feedback, approve, strict = false } = {}) {
     else {
       const out = await run(task, feedback, task.needsOk ? 'draft' : task.asked ? undefined : 'routine'); // STORE spec 0005: a task the owner gave a bot runs like a bar task
       task.result = out.result;
-      Object.assign(task, { read: out.read, tools: [...new Set([...(task.tools || []), ...out.tools])], used: [...new Set([...(task.used || []), ...out.used])], skills: out.skills, error: false, modelUsed: out.modelUsed, modelFrom: out.modelFrom, modelId: out.modelId, effortUsed: out.effortUsed, effortFrom: out.effortFrom, ...(out.team ? { team: out.team } : {}) });
+      Object.assign(task, { read: out.read, tools: [...new Set([...(task.tools || []), ...out.tools])], used: [...new Set([...(task.used || []), ...out.used])], skills: out.skills, error: false, modelUsed: out.modelUsed, modelFrom: out.modelFrom, modelId: out.modelId, effortUsed: out.effortUsed, effortFrom: out.effortFrom, ...(out.team ? { team: out.team } : {}), toolErrors: out.toolErrors?.length ? out.toolErrors : undefined }); // STORE (2 Dec 2026): toolErrors
       if (task.needsOk) { // STORE spec 0001: the draft's actions block → actions + actionsRead; only the fence leaves the draft
         for (const k of ['actions', 'actionsRead', 'actionsWhy', 'gateDenied', 'gateFailed']) delete task[k];
         Object.assign(task, { runDenied: out.runDenied?.length ? out.runDenied : undefined, runGateFailed: out.runGateFailed || undefined }); // STORE spec 0003: before the rules look at it
@@ -794,8 +799,8 @@ const server = http.createServer(async (req, res) => {
       const { feedback } = m[2] === 'revise' ? await body(req) : {};
       task.state = 'doing'; task.startedAt = Date.now(); save(list);
       const { usage: spent } = await meter.measure(async () => { try {
-        const { result, read, tools, used, skills: sk, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, team } = await run(task, feedback);
-        Object.assign(task, { state: 'done', doneAt: Date.now(), result, read, tools, used, skills: sk, error: false, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, ...(team ? { team } : {}) });
+        const { result, read, tools, used, skills: sk, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, team, toolErrors: te } = await run(task, feedback);
+        Object.assign(task, { state: 'done', doneAt: Date.now(), result, read, tools, used, skills: sk, error: false, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, ...(team ? { team } : {}), toolErrors: te?.length ? te : undefined }); // STORE (2 Dec 2026): toolErrors
         task.note = writeNote(task);
         await rebuildGraph();
       } catch (e) {

@@ -58,6 +58,31 @@ await step('roster: brief is accepted and trimmed', async () => {
   if (r.agents.find(a => a.id === 'piper').brief !== 'Three tiers.\nNever discount.') throw new Error('list brief not joined');
   if (r.agents.find(a => a.id === 'lexi').brief.length !== 2000 || !r.problems.some(p => /brief is over/.test(p))) throw new Error('long brief not trimmed with a warning');
 });
+// STORE (2 Dec 2026): a failed tool call is kept word for word, its input summarised, successes left out
+await step('tool errors: failed calls are kept, summarised and capped', async () => {
+  const { failedCalls, merge } = await import('./toolerrors.mjs');
+  const calls = [
+    { id: '1', name: 'mcp__claude-in-chrome__get_page_text', input: { tabId: 1 }, ok: true, error: null },
+    { id: '2', name: 'mcp__claude-in-chrome__browser_batch', input: { actions: [{ name: 'navigate', input: { url: 'https://x.test/a' } }, { name: 'computer', input: { action: 'scroll' } }] }, ok: false, error: 'Unauthorized Access' },
+    { id: '3', name: 'mcp__x__send', input: { body: 'y'.repeat(500) }, ok: false, error: 'z'.repeat(900) },
+    { id: '4', name: 'mcp__x__get', input: {}, ok: null, error: null },
+  ];
+  const e = failedCalls(calls);
+  if (e.length !== 2) throw new Error(`expected 2 failed calls, got ${e.length}`);
+  if (e[0].error !== 'Unauthorized Access' || e[0].input !== 'navigate https://x.test/a → computer:scroll') throw new Error('browser_batch not summarised: ' + e[0].input);
+  if (e[1].error.length !== 400 || e[1].input.length > 161) throw new Error('error or input not capped');
+  if (failedCalls(Array(20).fill(calls[1])).length !== 8 || failedCalls(undefined).length !== 0) throw new Error('cap or empty input wrong');
+  if (merge([e[0]], [], [e[1]]).length !== 2) throw new Error('merge lost a call');
+});
+// STORE (3 Dec 2026): a usage limit or an error result fails the run instead of becoming the deliverable
+await step('run failures: a usage limit or error result is a failure, real work is not', async () => {
+  const { failed } = await import('./runfail.mjs');
+  if (!/usage limit/.test(failed({ type: 'result', is_error: false, result: "You've hit your 5-hour limit · resets 11:10pm (Europe/Istanbul)" }) || '')) throw new Error('5-hour limit not caught');
+  if (!failed({ type: 'result', is_error: true, result: '' })) throw new Error('empty error result not caught');
+  if (!failed({ type: 'result', is_error: true, result: 'API Error: 529 overloaded' })) throw new Error('error result not caught');
+  if (failed({ type: 'result', is_error: false, result: '# Round 1\n' + 'Rate limits on the Ad Library slowed nothing. '.repeat(20) })) throw new Error('a long deliverable that mentions a rate limit was failed');
+  if (failed({ type: 'result', is_error: false, result: 'Done: 22 rows added.' }) !== null) throw new Error('a short real result was failed');
+});
 // STORE (30 Oct 2026, spec 0007 step 0): the shipped roster, without office.agents.local.json or the brain's agents.json, so the owner's names never break a check
 const shippedRoster = async () => { const R = await import('./roster.mjs'); return R.validate(JSON.parse(fs.readFileSync(R.FILE, 'utf8'))).agents; };
 await step('skills: shipped skills load and bind', async () => {
