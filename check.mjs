@@ -83,6 +83,21 @@ await step('run failures: a usage limit or error result is a failure, real work 
   if (failed({ type: 'result', is_error: false, result: '# Round 1\n' + 'Rate limits on the Ad Library slowed nothing. '.repeat(20) })) throw new Error('a long deliverable that mentions a rate limit was failed');
   if (failed({ type: 'result', is_error: false, result: 'Done: 22 rows added.' }) !== null) throw new Error('a short real result was failed');
 });
+// STORE (3 Dec 2026): a task stopped by a usage limit goes back on the clock for after the reset, at most 3 times
+await step('run failures: a usage limit puts the task back on the clock after the reset', async () => {
+  const { resumeAt, hold } = await import('./runfail.mjs');
+  const now = new Date(2026, 11, 3, 7, 0).getTime();
+  const a = new Date(resumeAt("You've hit your 5-hour limit · resets 11:10pm (Europe/Istanbul)", now));
+  if (a.getDate() !== 3 || a.getHours() !== 23 || a.getMinutes() !== 13) throw new Error('11:10pm today + 3 min expected, got ' + a);
+  const b = new Date(resumeAt('resets 5:10am', now));
+  if (b.getDate() !== 4 || b.getHours() !== 5) throw new Error('5:10am tomorrow expected, got ' + b);
+  if (resumeAt('API Error: 529 overloaded', now) !== null) throw new Error('an error with no reset time got one');
+  const t = { id: 'x', state: 'doing', doneAt: 1 };
+  if (!hold(t, { message: 'limit.', resumeAt: a.getTime() }, now) || t.state !== 'scheduled' || t.dueAt !== a.getTime() || t.error || t.doneAt) throw new Error('task not put back on the clock');
+  hold(t, { message: 'limit.', resumeAt: a.getTime() }, now); hold(t, { message: 'limit.', resumeAt: a.getTime() }, now);
+  if (hold(t, { message: 'limit.', resumeAt: a.getTime() }, now)) throw new Error('held more than 3 times');
+  if (hold({ id: 'y' }, new Error('boom'), now)) throw new Error('an error with no reset time was held');
+});
 // STORE (30 Oct 2026, spec 0007 step 0): the shipped roster, without office.agents.local.json or the brain's agents.json, so the owner's names never break a check
 const shippedRoster = async () => { const R = await import('./roster.mjs'); return R.validate(JSON.parse(fs.readFileSync(R.FILE, 'utf8'))).agents; };
 await step('skills: shipped skills load and bind', async () => {

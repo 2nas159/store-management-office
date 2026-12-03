@@ -184,7 +184,7 @@ async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RU
       if (code !== 0 && !gotResult) return fail(new Error(`claude exited ${code}${err ? ': ' + err.trim().slice(0, 300) : ''}`));
       if (!gotResult) { try { text = String(JSON.parse(out).result || '').trim(); } catch { text = out.trim(); } }
       bumpUsage(usageOut, modelUsageOut); // STORE: modelUsage is the whole run (Chrome's helper too)
-      if (runFailed) { console.warn(`  ✗ ${runFailed}`); return fail(new Error(runFailed)); } // STORE (3 Dec 2026, runfail.mjs)
+      if (runFailed) { console.warn(`  ✗ ${runFailed}`); return fail(Object.assign(new Error(runFailed), { resumeAt: runfail.resumeAt(text) })); } // STORE (3 Dec 2026, runfail.mjs): resumeAt when it was a usage limit
       resolve({ text, tools: used, calls, usage: usageOut, modelId: modelUsed });
     });
   });
@@ -504,7 +504,8 @@ async function runServerTask(id, { feedback, approve, strict = false } = {}) {
       else { Object.assign(task, { runDenied: out.runDenied?.length ? out.runDenied : undefined, runGateFailed: out.runGateFailed || undefined }); task.state = 'done'; task.doneAt = Date.now(); task.note = writeNote(task); await rebuildGraph(); } // STORE spec 0003: a read-only routine's blocks
     }
   } catch (e) {
-    delete task.approving; Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
+    delete task.approving;
+    if (approve || !runfail.hold(task, e)) Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true }); // STORE (3 Dec 2026): a usage limit puts a draft or task back on the clock, never a send
   } });
   task.usage = addTokens(task.usage, spent);
   list = load(); const i = list.findIndex(t => t.id === task.id); if (i >= 0) list[i] = task; save(list);
@@ -804,7 +805,7 @@ const server = http.createServer(async (req, res) => {
         task.note = writeNote(task);
         await rebuildGraph();
       } catch (e) {
-        Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
+        if (!runfail.hold(task, e)) Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true }); // STORE (3 Dec 2026): a usage limit puts it back on the clock
       } });
       task.usage = addTokens(task.usage, spent); // STORE: tokens per task
       const l2 = load(); const i = l2.findIndex(t => t.id === task.id); if (i >= 0) l2[i] = task; save(l2);
