@@ -43,6 +43,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { loadConfig, ROOT } from './config.mjs';
 import { layoutGraph, readVault, readOfficeNotes } from './graph-build.mjs';
+import { namedNotes } from './notes-named.mjs'; // STORE (3 Dec 2026)
 import { DEPTS, DEPT_KEYS } from './src/data.js';
 import * as mcp from './mcp.mjs';
 import { loadRoster } from './roster.mjs';
@@ -237,7 +238,8 @@ function relevantNotes(index, dept, text, n = 4) {
     if (s) scored.push([s, name]);
   }
   scored.sort((a, b) => b[0] - a[0]);
-  const picks = scored.slice(0, n).map(x => x[1]);
+  const named = namedNotes(index.keys(), text); // STORE (3 Dec 2026): a note the task names comes first, never lost to word overlap
+  const picks = [...named, ...scored.map(x => x[1]).filter(x => !named.includes(x))].slice(0, Math.max(n, named.length));
   if (mocName && index.has(mocName) && !picks.includes(mocName)) picks.push(mocName);
   return picks;
 }

@@ -126,6 +126,42 @@ await step('skills: a broken skill is refused, not applied', async () => {
   if (!sk.skills.find(x => x.name === 'oneliner' && x.departments.includes('fin'))) throw new Error('one-file skill not loaded');
   return `${sk.problems.length} problems reported · brain proposal wins`;
 });
+// STORE (3 Dec 2026): research.mjs counts a product's ads across every seller without a Claude run; the parser and the note are pure, so they are checked on a fixture
+await step('research: an Ad Library page is counted per product across sellers, and the note fits what an agent reads', async () => {
+  const R = await import('./research.mjs');
+  const card = (id, start, name, extra = '', dom = '') => `Active\nLibrary ID: ${id}\nStarted running on ${start}\nPlatforms\n​\n${extra}See ad details\n${name}\nSponsored\nCopy here\n${dom}\nShop now\n`;
+  const page = 'Meta Ad Library\nLog in\n~5,700 results\nThese results include ads that match your exact phrase search.\n' +
+    card(1, '2 Jun 2026', 'Hostage Tape', '3 ads use this creative and text\n') + card(2, '21 Jul 2025', 'Try Respire', '', 'AU.RESPIRE.COM') + card(3, 'Jul 3, 2026', 'Try Respire') + card(4, '1 Dec 2026', 'Honex');
+  const r = R.parseAdLibrary(page, new Date('2026-12-03T12:00:00'));
+  if (r.total !== 5700 || r.cards !== 4 || r.ads !== 6) throw new Error(`counts wrong: ${JSON.stringify({ total: r.total, cards: r.cards, ads: r.ads })}`);
+  if (r.advertisers.length !== 3 || r.advertisers.find(a => a.name === 'Hostage Tape').ads !== 3 || r.advertisers.find(a => a.name === 'Try Respire').domain !== 'au.respire.com') throw new Error('sellers wrong: ' + JSON.stringify(r.advertisers));
+  if (r.oldest !== '2025-07-21' || r.over60days !== 3) throw new Error(`dates wrong: ${r.oldest} · ${r.over60days}`);
+  if (R.parseAdLibrary('~12K results').total !== 12000 || R.parseAdLibrary('No ads match your search criteria').total !== 0) throw new Error('K totals or no results misread');
+  if (R.parseAdLibrary('Log in to Facebook\nYou must log in to continue.').status !== 'login') throw new Error('a login wall was not reported');
+  if (!/search_type=keyword_exact_phrase&q=%22mouth%20tape%22/.test(R.adsUrl('mouth tape')) || !/keyword_unordered&q=mouth%20tape/.test(R.adsUrl('mouth tape', { broad: true }))) throw new Error('search address wrong');
+  const long = r.advertisers.map(a => ({ ...a, name: 'A very long advertiser page name', domain: 'www.a-very-long-store-domain-name.com/products/x' })); // worst case: every top seller has a long name and store
+  const rows = Array.from({ length: R.NOTE_ROWS }, (_, i) => ({ phrase: 'a fairly long generic phrase ' + i, label: 'Brand name of the seller', url: 'x', status: 'ok', ...r, advertisers: long }));
+  if (!/Try Respire 2 \(au\.respire\.com\)/.test(R.noteText([{ phrase: 'mouth tape', url: 'x', status: 'ok', ...r }], { date: '2026-12-03' }))) throw new Error('a top seller is not shown with its store');
+  rows.push({ phrase: 'blocked one', status: 'error', error: 'timeout', url: 'x' });
+  const note = R.noteText(rows, { date: '2026-12-03', part: 1, parts: 2 });
+  if (note.length > 1800) throw new Error(`a full note is ${note.length} characters; agents read only 1,800`);
+  if (!/blocked one \| not read: timeout/.test(note)) throw new Error('an unread phrase is not marked "not read"');
+  return `~${r.total} · ${r.advertisers.length} sellers · oldest ${r.oldest} · full note ${note.length} chars`;
+});
+// STORE (3 Dec 2026): batch 3 named the ad-count notes but got the office's result notes instead (more shared words) and searched the web
+await step('notes: a brain note the task names is always read, by full name or by its dated prefix', async () => {
+  const { namedNotes, NAMED_MAX } = await import('./notes-named.mjs');
+  const names = ['ad-library-counts-2026-12-03-1', 'ad-library-counts-2026-12-03-2', 'ad-library-counts-2026-11-20-1', '2026-12-03 fill-candidates-rows-19-26-15-5-6-from-store-and-trendyol', 'MOC-Operations', 'CLAUDE', 'numbers-ledger'];
+  const a = namedNotes(names, 'Use the ad-library-counts notes of ad-library-counts-2026-12-03, parts 1 to 5, and the candidates rows.');
+  if (a.join() !== 'ad-library-counts-2026-12-03-1,ad-library-counts-2026-12-03-2') throw new Error('dated prefix: ' + a.join());
+  const b = namedNotes(names, 'Shipping comes from numbers-ledger; ask CLAUDE.');
+  if (b.join() !== 'numbers-ledger') throw new Error('full name: ' + b.join());
+  if (namedNotes(names, 'Fill the candidates rows from the store and Trendyol.').length) throw new Error('a note was taken by word overlap alone');
+  const many = Array.from({ length: 9 }, (_, i) => `ad-library-counts-2026-12-0${i + 1}-1`);
+  const c = namedNotes(many, 'ad-library-counts-2026-12-0');
+  if (c.length !== NAMED_MAX || c[0] !== 'ad-library-counts-2026-12-04-1') throw new Error('cap or newest-first wrong: ' + c.join());
+  return `dated prefix → 2 parts · full name → 1 · overlap alone → none · capped at ${NAMED_MAX}, newest kept`;
+});
 await step('lessons: a correction is recorded and standing rules come back', async () => {
   const learn = await import('./learn.mjs'); const os = await import('node:os');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-learn-')); const a = { id: 'piper', name: 'PROPOSALS', role: 'x', does: 'y' };

@@ -178,6 +178,14 @@ Skills and briefs take effect on the next task, no restart. `npm run check` vali
 http://localhost:4520/api/skills shows who has what. The full guide, including what the agent
 sees and how to write a good one, is **[SKILLS.md](SKILLS.md)**.
 
+**Ad counts without tokens (store fork).** `node research.mjs ads "mouth tape" "wrist roller"`
+(or `--file phrases.txt`, one `phrase | product` a line) counts each product's active ads in the
+Meta Ad Library across every seller, with no Claude run: a fresh logged-out Chrome reads the
+public search page. It writes short notes, `ad-library-counts-<date>.md`, into
+`<brain>/40-Marketing/product-research/` for the agents to read, and every card it read to
+`data/research/`. The `product-research` skill uses a note when one has the phrase and falls back
+to Chrome when it does not. Trendyol blocks automated browsers, so it stays with the agent.
+
 ### Or let the lead interview you
 
 Click a department lead and say **set up**. The lead asks five questions, one at a time: what
